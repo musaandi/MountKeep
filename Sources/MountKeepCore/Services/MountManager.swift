@@ -60,6 +60,7 @@ public final class MountManager: ObservableObject {
     private var failureCounts: [UUID: Int] = [:]
     private var retryDates: [UUID: Date] = [:]
     private var healthFailureCounts: [UUID: Int] = [:]
+    private var healthFailureDates: [UUID: Date] = [:]
     private var inFlightHealthChecks: Set<UUID> = []
     private var inFlightMountShareIDs: Set<UUID> = []
     private var inFlightMountServerIDs: Set<UUID> = []
@@ -71,6 +72,9 @@ public final class MountManager: ObservableObject {
     private var isRefreshingCapacities = false
     private var lastUpdateCheckDate: Date?
     private var lastHostSyncDate: [UUID: Date] = [:]
+    private var isSystemSleeping: Bool = false
+    private var lastWakeDate: Date?
+    private var isStatusBannerTransientRecovery: Bool = false
 
     private var pollTimer: Timer?
     private var debouncedCheckTask: Task<Void, Never>?
@@ -228,12 +232,20 @@ public final class MountManager: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.healthFailureCounts.removeAll()
+                self.isSystemSleeping = true
+                self.pollTimer?.invalidate()
+                self.pollTimer = nil
+                self.debouncedCheckTask?.cancel()
+                self.debouncedCheckTask = nil
+                for (_, task) in self.hostSyncTasks { task.cancel() }
+                self.hostSyncTasks.removeAll()
+                self.clearHealthFailures()
                 self.hostOfflineStrikes.removeAll()
                 self.lastHostSyncDate.removeAll()
                 if self.config.unmountOnSleep {
                     await self.unmountIdleSharesForSleep()
                 }
+                self.recomputePollTimer()
             }
         }
 
@@ -245,11 +257,14 @@ public final class MountManager: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.logger.info("System woke from sleep — scheduling network & mount check")
-                self.healthFailureCounts.removeAll()
+                self.isSystemSleeping = false
+                self.lastWakeDate = Date()
+                self.clearHealthFailures()
                 self.hostOfflineStrikes.removeAll()
                 self.lastHostSyncDate.removeAll()
                 self.clearBackoffs()
-                self.scheduleDebouncedCheck(delay: 6.0, forceRetry: true)
+                self.recomputePollTimer()
+                self.scheduleDebouncedCheck(delay: 8.0, forceRetry: true)
             }
         }
 
@@ -273,7 +288,7 @@ public final class MountManager: ObservableObject {
                 guard let self else { return }
                 self.refreshMountedSnapshotOnly()
                 self.recomputePollTimer()
-                if !self.config.paused && !self.allEnabledSharesAreAway {
+                if !self.config.paused && !self.allEnabledSharesAreAway && !self.isSystemSleeping {
                     self.scheduleDebouncedCheck(delay: 3.0, forceRetry: false)
                 }
             }
@@ -294,7 +309,7 @@ public final class MountManager: ObservableObject {
 
         let observer = NetworkPathObserver { [weak self] satisfied in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isSystemSleeping else { return }
                 self.logger.info("Network path changed (satisfied=\(satisfied)) — scheduling check")
                 self.clearBackoffs()
                 self.scheduleDebouncedCheck(delay: 2.0, forceRetry: true)
@@ -306,7 +321,7 @@ public final class MountManager: ObservableObject {
 
     private func recomputePollTimer() {
         let desired: PollCadence
-        if config.paused {
+        if config.paused || isSystemSleeping {
             desired = .dormant
         } else {
             let activeServers = config.servers.filter { server in
@@ -350,18 +365,66 @@ public final class MountManager: ObservableObject {
     }
 
     private func scheduleDebouncedCheck(delay: TimeInterval, forceRetry: Bool) {
+        guard !isSystemSleeping else { return }
         debouncedCheckTask?.cancel()
         debouncedCheckTask = Task { [weak self] in
             let ns = UInt64(max(0.1, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
-            guard !Task.isCancelled else { return }
-            await self?.checkAll(forceRetry: forceRetry)
+            guard !Task.isCancelled, let self, !self.isSystemSleeping else { return }
+            await self.checkAll(forceRetry: forceRetry)
         }
     }
 
     private func clearBackoffs() {
         failureCounts.removeAll()
         retryDates.removeAll()
+    }
+
+    private func clearHealthFailures() {
+        healthFailureCounts.removeAll()
+        healthFailureDates.removeAll()
+    }
+
+    private func setTransientBanner(_ message: String) {
+        statusBanner = message
+        isStatusBannerTransientRecovery = true
+    }
+
+    private func setPersistentBanner(_ message: String) {
+        statusBanner = message
+        isStatusBannerTransientRecovery = false
+    }
+
+    private func clearTransientBannerIfRecovered() {
+        guard isStatusBannerTransientRecovery else { return }
+        var mountedCount = 0
+        for server in config.servers where !isServerAway(server) {
+            guard hostStates[server.id]?.isOnline == true else { continue }
+            for share in server.shares where share.enabled {
+                switch shareStates[share.id] ?? .unknown {
+                case .mounted:
+                    mountedCount += 1
+                case .manuallyUnmounted:
+                    break
+                default:
+                    return
+                }
+            }
+        }
+        if mountedCount > 0 {
+            statusBanner = nil
+            isStatusBannerTransientRecovery = false
+        }
+    }
+
+    private func effectiveMountTimeout(for server: ServerConfig, share: ShareConfig, baseTimeout: TimeInterval) -> TimeInterval {
+        let isColdServer = !server.shares.contains { shareStates[$0.id]?.isMounted == true }
+        let hasPriorTimeoutOrFailure = consecutiveNetFSTimeouts > 0 || (failureCounts[share.id] ?? 0) > 0
+        let inRecentWakeWindow = lastWakeDate.map { Date().timeIntervalSince($0) < 60.0 } ?? false
+        if isColdServer || hasPriorTimeoutOrFailure || inRecentWakeWindow {
+            return max(baseTimeout, 45.0)
+        }
+        return baseTimeout
     }
 
     // MARK: - Core Reconciliation
@@ -374,6 +437,10 @@ public final class MountManager: ObservableObject {
 
     private func handleDidMountNotification(volumeURL: URL?) {
         let mounted = MountInspector.mountedSMBShares()
+        if isSystemSleeping {
+            applyMountedSnapshot(mounted)
+            return
+        }
         var targetServerIDs = applyMountedSnapshot(mounted)
 
         // If no tracked share transitioned to mounted, check whether this event was an SMB mount
@@ -478,7 +545,7 @@ public final class MountManager: ObservableObject {
             var isOnlineNow = probe.isReachable
             if !isOnlineNow,
                let canaryMount = latestServer.shares.compactMap({ self.shareStates[$0.id]?.mountPoint }).first {
-                let health = await NetFSMounter.checkMountHealth(mountPoint: canaryMount, timeout: 2.0)
+                let health = await NetFSMounter.checkMountHealth(mountPoint: canaryMount, timeout: 4.0)
                 isOnlineNow = (health == .healthy)
             }
 
@@ -616,6 +683,7 @@ public final class MountManager: ObservableObject {
     }
 
     public func checkAll(forceRetry: Bool = false) async {
+        guard !isSystemSleeping else { return }
         if isChecking {
             pendingRecheck = true
             pendingForceRetry = pendingForceRetry || forceRetry
@@ -631,8 +699,10 @@ public final class MountManager: ObservableObject {
                 let nextForce = pendingForceRetry
                 pendingRecheck = false
                 pendingForceRetry = false
-                Task { @MainActor in
-                    await self.checkAll(forceRetry: nextForce)
+                if !isSystemSleeping {
+                    Task { @MainActor in
+                        await self.checkAll(forceRetry: nextForce)
+                    }
                 }
             }
         }
@@ -644,8 +714,16 @@ public final class MountManager: ObservableObject {
         let initialMounted = MountInspector.mountedSMBShares()
         applyMountedSnapshot(initialMounted)
 
-        // One-time v1 -> v2 migration: auto-capture current router as Home Network if home shares are active/reachable.
+        // One-time config migrations (v1 -> v2 -> v3):
+        // - Upgrade legacy 15s mount timeout floor to 30s to prevent premature NetFS cancellations.
+        // - Auto-capture current router as Home Network if home shares are active/reachable.
         if config.version < AppConfig.currentVersion {
+            var changedConfig = false
+            if config.mountTimeoutSeconds < 30 {
+                config.mountTimeoutSeconds = 30
+                logger.info("Migrated mountTimeoutSeconds to 30s to prevent premature NetFS cancellations")
+                changedConfig = true
+            }
             var migrated = false
             if config.homeNetworks.isEmpty, let fingerprint = HomeNetworkDetector.makeFingerprint(from: snapshot) {
                 let anyMounted = !initialMounted.isEmpty
@@ -664,6 +742,9 @@ public final class MountManager: ObservableObject {
             }
             if migrated {
                 config.version = AppConfig.currentVersion
+                changedConfig = true
+            }
+            if changedConfig {
                 saveConfig()
             }
         }
@@ -770,7 +851,7 @@ public final class MountManager: ObservableObject {
                 var anyMountedShareHealthy = false
                 if previousState != .shuttingDown && previousState != .waking,
                    let canaryMount = mountedPoints.first {
-                    let health = await NetFSMounter.checkMountHealth(mountPoint: canaryMount, timeout: 2.0)
+                    let health = await NetFSMounter.checkMountHealth(mountPoint: canaryMount, timeout: 4.0)
                     precomputedHealthByMountPoint[canaryMount] = health
                     anyMountedShareHealthy = (health == .healthy)
                 }
@@ -829,8 +910,10 @@ public final class MountManager: ObservableObject {
             return
         }
 
-        // 4. Zombie / Hung Mount Self-Healing for mounted shares on eligible servers.
-        if config.healZombieMounts {
+        // 4. Zombie / Hung Mount Self-Healing for mounted shares on eligible servers
+        // (skipped during the first 20s after wake so kernel smbfs sessions can finish reconnecting).
+        let inWakeGrace = lastWakeDate.map { Date().timeIntervalSince($0) < 20.0 } ?? false
+        if config.healZombieMounts && !inWakeGrace {
             await healStaleMountsIfNeeded(
                 for: eligibleServers,
                 reachableByServer: reachableByServer,
@@ -869,6 +952,7 @@ public final class MountManager: ObservableObject {
 
         applyMountedSnapshot(MountInspector.mountedSMBShares())
         await refreshCapacities(force: forceRetry)
+        clearTransientBannerIfRecovered()
     }
 
     // MARK: - Stale Cleanup & Zombie Healing
@@ -962,6 +1046,7 @@ public final class MountManager: ObservableObject {
             logger.warn("Host \(server.host) confirmed offline — force-unmounting stale share \(mountPoint)")
             _ = await NetFSMounter.forceUnmount(mountPoint: mountPoint)
             healthFailureCounts[share.id] = nil
+            healthFailureDates[share.id] = nil
             shareStates[share.id] = .hostOffline
             healedAny = true
         }
@@ -979,7 +1064,7 @@ public final class MountManager: ObservableObject {
             ) { group in
                 for item in toProbe {
                     group.addTask {
-                        let health = await NetFSMounter.checkMountHealth(mountPoint: item.mountPoint, timeout: 3.0)
+                        let health = await NetFSMounter.checkMountHealth(mountPoint: item.mountPoint, timeout: 8.0)
                         return (item.server, item.share, item.mountPoint, health)
                     }
                 }
@@ -990,16 +1075,23 @@ public final class MountManager: ObservableObject {
         }
 
         let results = alreadyMeasured + probedResults
+        let now = Date()
 
         for (server, share, mountPoint, health) in results {
             inFlightHealthChecks.remove(share.id)
             switch health {
             case .healthy:
                 healthFailureCounts[share.id] = nil
+                healthFailureDates[share.id] = nil
 
             case .stale(let reason):
-                let count = (healthFailureCounts[share.id] ?? 0) + 1
+                let count = HostSyncPolicy.nextHealthStrikeCount(
+                    previousCount: healthFailureCounts[share.id] ?? 0,
+                    lastStrikeDate: healthFailureDates[share.id],
+                    now: now
+                )
                 healthFailureCounts[share.id] = count
+                healthFailureDates[share.id] = now
                 let hostOnline = reachableByServer[server.id] ?? false
                 // Immediately heal hard errors when host is reachable, or after 2 consecutive failures.
                 if hostOnline || count >= 2 {
@@ -1007,19 +1099,26 @@ public final class MountManager: ObservableObject {
                     logger.warn("Detected stale mount at \(mountPoint) (\(reason)) — force-unmounting to heal")
                     _ = await NetFSMounter.forceUnmount(mountPoint: mountPoint)
                     healthFailureCounts[share.id] = nil
+                    healthFailureDates[share.id] = nil
                     shareStates[share.id] = hostOnline ? .unmounted : .hostOffline
                     healedAny = true
                 }
 
             case .timedOut:
-                let count = (healthFailureCounts[share.id] ?? 0) + 1
+                let count = HostSyncPolicy.nextHealthStrikeCount(
+                    previousCount: healthFailureCounts[share.id] ?? 0,
+                    lastStrikeDate: healthFailureDates[share.id],
+                    now: now
+                )
                 healthFailureCounts[share.id] = count
+                healthFailureDates[share.id] = now
                 logger.warn("Health probe timed out for \(mountPoint) (strike \(count)/2)")
                 if count >= 2 {
                     shareStates[share.id] = .healing
                     logger.warn("Mount \(mountPoint) unresponsive across 2 checks — force-unmounting to heal")
                     _ = await NetFSMounter.forceUnmount(mountPoint: mountPoint)
                     healthFailureCounts[share.id] = nil
+                    healthFailureDates[share.id] = nil
                     let hostOnline = reachableByServer[server.id] ?? false
                     shareStates[share.id] = hostOnline ? .unmounted : .hostOffline
                     healedAny = true
@@ -1058,11 +1157,10 @@ public final class MountManager: ObservableObject {
                 continue
             }
 
-            // Cold SMB sessions (first share mounted on a newly woken/online server) can take 20-35s.
-            // Giving the initial share at least 45s avoids premature NetFSMountURLCancel calls that can
-            // leak stuck DCERPC threads inside macOS's NetAuthSysAgent.
-            let anyMountedOnServer = server.shares.contains { shareStates[$0.id]?.isMounted == true }
-            let effectiveTimeout = anyMountedOnServer ? timeout : max(timeout, 45.0)
+            // Cold SMB sessions, post-wake mounts, and retries after timeouts can take 20-35s.
+            // Giving at least 45s avoids premature NetFSMountURLCancel calls that can leak
+            // stuck DCERPC threads inside macOS's NetAuthSysAgent and create -1 volume stubs.
+            let effectiveTimeout = effectiveMountTimeout(for: server, share: share, baseTimeout: timeout)
 
             let step = await mountSingleShareInternal(server: server, share: share, timeout: effectiveTimeout)
             if case .failedServerWide(let message, let isAuthError) = step {
@@ -1150,11 +1248,13 @@ public final class MountManager: ObservableObject {
             failureCounts[share.id] = nil
             retryDates[share.id] = nil
             healthFailureCounts[share.id] = nil
+            healthFailureDates[share.id] = nil
             manuallyUnmountedShareIDs.remove(share.id)
             shareStates[share.id] = .mounted(mountPoint: mountPoint)
             authNotifier.clearThrottle(forServerID: server.id)
             logger.info("Mounted \(server.host)/\(share.name) at \(mountPoint)")
             syncHostOnlineStateIfNeeded(forServerID: server.id)
+            clearTransientBannerIfRecovered()
             return .mounted
 
         case .failed(let code, let message, let isAuthError):
@@ -1172,9 +1272,12 @@ public final class MountManager: ObservableObject {
                 hostOfflineStrikes[server.id] = nil
                 failureCounts[share.id] = nil
                 retryDates[share.id] = nil
+                healthFailureCounts[share.id] = nil
+                healthFailureDates[share.id] = nil
                 shareStates[share.id] = .mounted(mountPoint: existing.mountPoint)
                 authNotifier.clearThrottle(forServerID: server.id)
                 syncHostOnlineStateIfNeeded(forServerID: server.id)
+                clearTransientBannerIfRecovered()
                 return .mounted
             }
 
@@ -1232,18 +1335,19 @@ public final class MountManager: ObservableObject {
         logger.warn("Detected unresponsive macOS NetAuthSysAgent (TCP :445 reachable on \(server.host) while NetFS timed out twice) — restarting NetAuthSysAgent to recover")
         let restarted = await NetFSMounter.restartNetAuthSysAgent()
         if restarted {
-            statusBanner = "Restarted unresponsive macOS NetAuthSysAgent — retrying mounts…"
+            setTransientBanner("Restarted unresponsive macOS NetAuthSysAgent — retrying mounts…")
             clearBackoffs()
             scheduleDebouncedCheck(delay: 1.5, forceRetry: true)
         }
     }
 
     public func restartNetAuthAgentNow() {
+        isSystemSleeping = false
         Task {
             logger.info("User triggered manual NetAuthSysAgent restart")
             _ = await NetFSMounter.restartNetAuthSysAgent()
             consecutiveNetFSTimeouts = 0
-            statusBanner = "Restarted macOS NetAuthSysAgent — re-checking mounts…"
+            setTransientBanner("Restarted macOS NetAuthSysAgent — re-checking mounts…")
             clearBackoffs()
             await checkAll(forceRetry: true)
         }
@@ -1253,9 +1357,11 @@ public final class MountManager: ObservableObject {
 
     public func dismissBanner() {
         statusBanner = nil
+        isStatusBannerTransientRecovery = false
     }
 
     public func syncNow() {
+        isSystemSleeping = false
         clearBackoffs()
         Task {
             await checkAll(forceRetry: true)
@@ -1264,6 +1370,7 @@ public final class MountManager: ObservableObject {
     }
 
     public func mountAllNow() {
+        isSystemSleeping = false
         manuallyUnmountedShareIDs.removeAll()
         clearBackoffs()
         if config.paused {
@@ -1277,6 +1384,7 @@ public final class MountManager: ObservableObject {
     }
 
     public func togglePause() {
+        isSystemSleeping = false
         config.paused.toggle()
         saveConfig()
         logger.info(config.paused ? "Auto-mount paused by user" : "Auto-mount resumed by user")
@@ -1288,17 +1396,18 @@ public final class MountManager: ObservableObject {
     }
 
     public func mountShare(serverID: UUID, shareID: UUID) {
+        isSystemSleeping = false
         guard !inFlightMountShareIDs.contains(shareID),
               !inFlightMountServerIDs.contains(serverID),
               let server = config.servers.first(where: { $0.id == serverID }),
               let share = server.shares.first(where: { $0.id == shareID }) else { return }
 
         manuallyUnmountedShareIDs.remove(shareID)
+        let timeout = effectiveMountTimeout(for: server, share: share, baseTimeout: TimeInterval(config.mountTimeoutSeconds))
         failureCounts[shareID] = nil
         retryDates[shareID] = nil
 
         let anyMounted = server.shares.contains { shareStates[$0.id]?.isMounted == true }
-        let timeout = anyMounted ? TimeInterval(config.mountTimeoutSeconds) : max(TimeInterval(config.mountTimeoutSeconds), 45.0)
         Task {
             guard !inFlightMountServerIDs.contains(serverID) else { return }
             inFlightMountServerIDs.insert(serverID)
@@ -1337,7 +1446,7 @@ public final class MountManager: ObservableObject {
                 shareStates[shareID] = .manuallyUnmounted
             case .failure(let error):
                 logger.warn("Failed to unmount \(mountPoint): \(error.localizedDescription)")
-                statusBanner = "Could not unmount: \(error.localizedDescription)"
+                setPersistentBanner("Could not unmount: \(error.localizedDescription)")
             }
             refreshMountedSnapshotOnly()
             recomputePollTimer()
@@ -1346,6 +1455,7 @@ public final class MountManager: ObservableObject {
 
     /// Bulk mount all enabled shares for a single server.
     public func mountAllForServer(serverID: UUID) {
+        isSystemSleeping = false
         guard let server = config.servers.first(where: { $0.id == serverID }) else { return }
         for share in server.shares where share.enabled {
             manuallyUnmountedShareIDs.remove(share.id)
@@ -1406,7 +1516,7 @@ public final class MountManager: ObservableObject {
                 }
             }
             if !failures.isEmpty {
-                statusBanner = "Some shares busy: \(failures.joined(separator: "; "))"
+                setPersistentBanner("Some shares busy: \(failures.joined(separator: "; "))")
             }
             refreshMountedSnapshotOnly()
             recomputePollTimer()
@@ -1415,9 +1525,10 @@ public final class MountManager: ObservableObject {
 
     /// Sends a Wake-on-LAN magic packet to an offline PC and accelerates follow-up probes to mount as soon as it boots.
     public func wakeServer(serverID: UUID) {
+        isSystemSleeping = false
         guard let server = config.servers.first(where: { $0.id == serverID }),
               let mac = server.macAddress else {
-            statusBanner = "No MAC address configured for Wake-on-LAN."
+            setPersistentBanner("No MAC address configured for Wake-on-LAN.")
             return
         }
 
@@ -1440,7 +1551,7 @@ public final class MountManager: ObservableObject {
                 self.logger.info("Sent Wake-on-LAN magic packet to \(server.host) (\(mac)) via \(count) broadcast target(s)")
             case .failure(let err):
                 self.logger.warn("Wake-on-LAN failed for \(server.host): \(err.localizedDescription)")
-                self.statusBanner = "Wake-on-LAN failed: \(err.localizedDescription)"
+                self.setPersistentBanner("Wake-on-LAN failed: \(err.localizedDescription)")
                 self.hostStates[serverID] = .offline
                 return
             }
@@ -1465,7 +1576,7 @@ public final class MountManager: ObservableObject {
     public func shutdownServer(serverID: UUID) {
         guard let server = config.servers.first(where: { $0.id == serverID }),
               server.canRemoteShutdown else {
-            statusBanner = "Remote shutdown is not configured for this server."
+            setPersistentBanner("Remote shutdown is not configured for this server.")
             return
         }
 
@@ -1478,6 +1589,7 @@ public final class MountManager: ObservableObject {
 
         hostStates[serverID] = .shuttingDown
         statusBanner = nil
+        isStatusBannerTransientRecovery = false
 
         shutdownPollTasks[serverID] = Task { [weak self] in
             guard let self else { return }
@@ -1505,7 +1617,7 @@ public final class MountManager: ObservableObject {
             self.refreshMountedSnapshotOnly()
 
             if !busyShares.isEmpty {
-                self.statusBanner = "Shutdown cancelled for \(server.host): \(busyShares.joined(separator: ", ")) still in use."
+                self.setPersistentBanner("Shutdown cancelled for \(server.host): \(busyShares.joined(separator: ", ")) still in use.")
                 self.hostStates[serverID] = .unknown
                 await self.checkAll(forceRetry: false)
                 return
@@ -1523,7 +1635,7 @@ public final class MountManager: ObservableObject {
                 self.logger.info("Sent remote shutdown command to \(server.host) via SSH (\(server.effectiveSSHUsername)@\(server.host))")
             case .failure(let err):
                 self.logger.warn("Remote shutdown failed for \(server.host): \(err.localizedDescription)")
-                self.statusBanner = "Shutdown failed for \(server.host): \(err.localizedDescription)"
+                self.setPersistentBanner("Shutdown failed for \(server.host): \(err.localizedDescription)")
                 self.hostStates[serverID] = .unknown
                 await self.checkAll(forceRetry: false)
                 return
@@ -1695,7 +1807,7 @@ public final class MountManager: ObservableObject {
             logger.info("SMB Wi-Fi stability (~/Library/Preferences/nsmb.conf) set to \(smbWiFiStabilityEnabled)")
         } catch {
             logger.error("Failed to update nsmb.conf: \(error.localizedDescription)")
-            statusBanner = "Could not update nsmb.conf: \(error.localizedDescription)"
+            setPersistentBanner("Could not update nsmb.conf: \(error.localizedDescription)")
         }
     }
 
@@ -1736,7 +1848,7 @@ public final class MountManager: ObservableObject {
                 self.smbStabilityNeedsReconnect = false
                 self.logger.info("Reconnected SMB shares with updated nsmb.conf settings")
             } else {
-                self.statusBanner = "Skipped busy share(s): \(busyNames.joined(separator: ", ")). They will use the new SMB settings on next reconnect."
+                self.setPersistentBanner("Skipped busy share(s): \(busyNames.joined(separator: ", ")). They will use the new SMB settings on next reconnect.")
             }
         }
     }
@@ -1917,7 +2029,7 @@ public final class MountManager: ObservableObject {
             logger.info("Launch at Login \(launchAtLogin ? "enabled" : "disabled")")
         } catch {
             logger.error("Failed to update Launch at Login: \(error.localizedDescription)")
-            statusBanner = "Launch at Login error: \(error.localizedDescription)"
+            setPersistentBanner("Launch at Login error: \(error.localizedDescription)")
         }
     }
 

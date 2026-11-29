@@ -249,22 +249,22 @@ public struct PopoverView: View {
                 .help("Open MountKeep v\(update.version) on GitHub")
             }
 
-            Button {
-                manager.syncNow()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .medium))
-                    .rotationEffect(.degrees(manager.isChecking ? 360 : 0))
-                    .animation(
-                        manager.isChecking
-                            ? .linear(duration: 0.9).repeatForever(autoreverses: false)
-                            : .default,
-                        value: manager.isChecking
-                    )
+            if manager.isChecking {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 16, height: 16)
+                    .help("Checking shares…")
+            } else {
+                Button {
+                    manager.syncNow()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.borderless)
+                .help("Check & Sync Now")
             }
-            .buttonStyle(.borderless)
-            .help("Check & Sync Now")
-            .disabled(manager.isChecking)
 
             Button {
                 manager.togglePause()

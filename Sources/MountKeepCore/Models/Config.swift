@@ -146,7 +146,7 @@ public struct ServerConfig: Codable, Identifiable, Equatable, Hashable, Sendable
 }
 
 public struct AppConfig: Codable, Equatable, Sendable {
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     public var version: Int
     public var pollIntervalSeconds: Int
@@ -417,6 +417,22 @@ public enum HostSyncPolicy {
             return true
         }
         return false
+    }
+
+    /// Computes the next consecutive health-check failure strike count, resetting to 1 if the previous
+    /// strike is nil or older than `maxStrikeAgeSeconds` (default 4 minutes).
+    public static func nextHealthStrikeCount(
+        previousCount: Int,
+        lastStrikeDate: Date?,
+        now: Date = Date(),
+        maxStrikeAgeSeconds: TimeInterval = 240
+    ) -> Int {
+        guard previousCount > 0,
+              let lastStrikeDate,
+              now.timeIntervalSince(lastStrikeDate) <= maxStrikeAgeSeconds else {
+            return 1
+        }
+        return previousCount + 1
     }
 }
 

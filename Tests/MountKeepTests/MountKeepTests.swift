@@ -641,4 +641,48 @@ final class MountKeepTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         XCTAssertFalse(SMBClientConfig.isWiFiStabilityEnabled(at: fileURL))
     }
+
+    func testHealthStrikeExpirationWindow() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // First strike always starts at 1.
+        XCTAssertEqual(HostSyncPolicy.nextHealthStrikeCount(previousCount: 0, lastStrikeDate: nil, now: t0), 1)
+        XCTAssertEqual(HostSyncPolicy.nextHealthStrikeCount(previousCount: 1, lastStrikeDate: nil, now: t0), 1)
+
+        // Consecutive failure within the 4-minute window (120s <= 240s) increments to 2.
+        XCTAssertEqual(
+            HostSyncPolicy.nextHealthStrikeCount(
+                previousCount: 1,
+                lastStrikeDate: t0,
+                now: t0.addingTimeInterval(120)
+            ),
+            2
+        )
+
+        // Boundary at exactly 240s increments to 2; past 240s resets to 1 so stale blips never stack.
+        XCTAssertEqual(
+            HostSyncPolicy.nextHealthStrikeCount(
+                previousCount: 1,
+                lastStrikeDate: t0,
+                now: t0.addingTimeInterval(240)
+            ),
+            2
+        )
+        XCTAssertEqual(
+            HostSyncPolicy.nextHealthStrikeCount(
+                previousCount: 1,
+                lastStrikeDate: t0,
+                now: t0.addingTimeInterval(241)
+            ),
+            1
+        )
+        XCTAssertEqual(
+            HostSyncPolicy.nextHealthStrikeCount(
+                previousCount: 1,
+                lastStrikeDate: t0,
+                now: t0.addingTimeInterval(3600)
+            ),
+            1
+        )
+    }
 }

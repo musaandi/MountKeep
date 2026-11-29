@@ -2,6 +2,15 @@
 
 All notable changes to MountKeep are documented in this file.
 
+## [1.6.3] - 2026-11-29
+
+### Fixed
+- **Bouncing / Clipped Header Refresh Icon:** Replaced the off-center rotating SF Symbol animation on the popover refresh button with a fixed `16×16` `.mini` `ProgressView` spinner while checking, eliminating vertical bouncing and top-edge clipping.
+- **No Polling or Unmounts During macOS `DarkWake` / Sleep:** Suspended the poll timer, debounced checks, mount notifications, and health probes between `willSleepNotification` and `didWakeNotification`, with a 20-second post-wake reconnect grace window so `Deep Idle` maintenance wakes never force-unmount healthy drives or stall `NetAuthSysAgent`.
+- **Health-Strike Expiration & 8s HDD Spin-Up Timeout:** Added a 4-minute consecutive failure window (`HostSyncPolicy.nextHealthStrikeCount`) and raised `checkMountHealth` timeout from `3s` to `8s` (and `4s` on canary checks), preventing isolated slow archive-HDD spin-ups hours apart from stacking into a false force-unmount.
+- **Legacy Timeout Migration & Extended 45s Grace:** Automatically upgraded legacy `< 30s` `mountTimeoutSeconds` configs to `30s` and extended `45s` mount grace to post-wake mounts and retries after timeouts, reducing premature `NetFSMountURLCancel` calls and `-1` `/Volumes` suffix drift.
+- **Auto-Clear Transient Recovery Banner:** Automatically clears `Restarted unresponsive macOS NetAuthSysAgent…` banners once reachable enabled shares finish remounting.
+
 ## [1.6.2] - 2026-11-23
 
 ### Added
